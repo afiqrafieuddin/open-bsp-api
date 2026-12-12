@@ -43,6 +43,11 @@ import {
   recordTemplateQuality,
   recordTemplateStatus,
 } from "./standing.ts";
+import {
+  type BruneiRow,
+  handleBruneiChatbot,
+  sandboxBruneiConfig,
+} from "../_shared/brunei/handler.ts";
 
 const API_VERSION = "v24.0";
 const VERIFY_TOKEN = Deno.env.get("WHATSAPP_VERIFY_TOKEN");
@@ -647,6 +652,154 @@ function revokeRow(
     status: { deleted: stamp },
     timestamp: stamp,
   } as MessageInsert;
+}
+
+/**
+ * Brunei auto-reply layer (wa-saas PROJECT-SCOPE §3 #3/§7). Opt-in with
+ * BRUNEI_CHATBOT_ENABLED=1; Flow launches additionally need
+ * WA_FLOW_ID_<KIND> per kind + WHATSAPP_FLOW_TOKEN_SECRET. Outgoing rows
+ * inserted here are dispatched by whatsapp-dispatcher like staff replies.
+ * Per-message failures are logged, never thrown: the webhook must still
+ * acknowledge Meta, and the idempotency guard (an existing reply naming
+ * this message id) prevents duplicates on retries.
+ */
+async function runBruneiChatbot(
+  client: ReturnType<typeof createUnsecureClient>,
+  rows: MessageInsert[],
+): Promise<void> {
+  if (Deno.env.get("BRUNEI_CHATBOT_ENABLED") !== "1") return;
+
+  const config = sandboxBruneiConfig({
+    flowTokenSecret: Deno.env.get("WHATSAPP_FLOW_TOKEN_SECRET") ?? null,
+    flowIds: {
+      order: Deno.env.get("WA_FLOW_ID_ORDER") ?? undefined,
+      booking: Deno.env.get("WA_FLOW_ID_BOOKING") ?? undefined,
+      quote: Deno.env.get("WA_FLOW_ID_QUOTE") ?? undefined,
+      feedback: Deno.env.get("WA_FLOW_ID_FEEDBACK") ?? undefined,
+    },
+  });
+
+  // The Brunei tables are not in the generated db_types yet; the untyped
+  // client view is deliberate (same pattern as whatsapp-flows/index.ts).
+  // deno-lint-ignore no-explicit-any
+  const anyClient = client as unknown as { from(table: string): any };
+
+  for (const row of rows) {
+    try {
+      const sender = row.sender_address;
+      // Customer-authored only: echoes carry our own address as sender.
+      if (!sender || sender === row.organization_address) continue;
+      if (row.service !== "whatsapp") continue;
+      const externalId = row.external_id;
+      if (!externalId || !row.organization_id) continue;
+
+      const content = (row.content ?? {}) as Record<string, unknown>;
+      const text = typeof content.text === "string" ? content.text : null;
+      const buttonId = extractButtonId(content);
+      if (!text && !buttonId) continue;
+
+      const result = await handleBruneiChatbot(
+        {
+          organizationId: row.organization_id,
+          organizationAddress: row.organization_address ?? "",
+          service: row.service,
+          peerAddress: row.conversation_address ?? sender,
+          externalId,
+          text,
+          buttonId,
+          conversationId: row.conversation_id ?? null,
+        },
+        {
+          findConversationId: async (orgId, orgAddress, peer, service) => {
+            const { data } = await client
+              .from("conversations")
+              .select("id")
+              .eq("organization_id", orgId)
+              .eq("organization_address", orgAddress)
+              .eq("address", peer)
+              .eq("service", service)
+              .maybeSingle();
+            return data?.id ?? null;
+          },
+          hasChatbotReply: async (orgId, extId) => {
+            const { data } = await client
+              .from("messages")
+              .select("id")
+              .eq("organization_id", orgId)
+              .eq("content->>re_message_id", extId)
+              .limit(1);
+            return (data?.length ?? 0) > 0;
+          },
+          insertMessage: async (messageRow: BruneiRow) => {
+            const { error } = await client
+              .from("messages")
+              .insert(messageRow as unknown as MessageInsert);
+            if (error) throw error;
+          },
+          insertAiInteraction: async (interaction: BruneiRow) => {
+            const { error } = await anyClient
+              .from("ai_interactions")
+              .insert(interaction);
+            if (error) throw error;
+          },
+          insertAssignmentEvent: async (event: BruneiRow) => {
+            const { error } = await anyClient
+              .from("assignment_events")
+              .insert(event);
+            if (error) throw error;
+          },
+          listProducts: async (orgId) => {
+            const { data, error } = await anyClient
+              .from("products")
+              .select("name, name_ms, price_cents, currency")
+              .eq("organization_id", orgId)
+              .eq("active", true)
+              .order("category")
+              .order("name")
+              .limit(15);
+            if (error) throw error;
+            type ProductRow = {
+              name: string;
+              name_ms: string | null;
+              price_cents: number;
+              currency: string;
+            };
+            return ((data ?? []) as ProductRow[]).map((p) => ({
+              name: p.name,
+              nameMs: p.name_ms,
+              priceCents: p.price_cents,
+              currency: p.currency,
+            }));
+          },
+        },
+        config,
+      );
+      if (result.handled) {
+        log.info("Brunei chatbot handled message", {
+          external_id: externalId,
+          action: result.action,
+          reason: result.reason,
+          lang: result.lang,
+        });
+      }
+    } catch (error) {
+      log.error("Brunei chatbot skipped message", {
+        external_id: row.external_id,
+        error: error instanceof Error ? error.message : error,
+      });
+    }
+  }
+}
+
+/** WhatsApp button/list tap id from an inbound interactive content, if any. */
+function extractButtonId(content: Record<string, unknown>): string | null {
+  const data = content.data as
+    | {
+      button_reply?: { id?: string };
+      list_reply?: { id?: string };
+    }
+    | undefined;
+  return data?.button_reply?.id ?? data?.list_reply?.id ?? null;
 }
 
 async function processMessage(request: Request): Promise<Response> {
@@ -1557,6 +1710,14 @@ async function processMessage(request: Request): Promise<Response> {
 
   await upsertBatch("statuses", await rescheduleHeldBack(client, statuses));
   await upsertBatch("messages", patchedMessages);
+
+  // Brunei chatbot: answer new customer messages (opt-in via env). Never
+  // allowed to fail the webhook — Meta retries must not duplicate replies.
+  await runBruneiChatbot(client, patchedMessages).catch((error) =>
+    log.error("Brunei chatbot failed", {
+      error: error instanceof Error ? error.message : error,
+    })
+  );
 
   // After the messages, so a message delivered in the same webhook is there
   // for its edit or delete to land on.

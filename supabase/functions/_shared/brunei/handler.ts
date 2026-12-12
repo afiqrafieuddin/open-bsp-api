@@ -1,0 +1,409 @@
+// Brunei chatbot glue for the WhatsApp webhook (PROJECT-SCOPE.md §3 #3,
+// §7). Decision layer only: the webhook passes each new customer message
+// in and executes the effects through injected deps (DB inserts). Sending
+// is OpenBSP's own path — inserted outgoing `messages` rows (sender null)
+// are dispatched by whatsapp-dispatcher like any staff reply.
+//
+// Effects by chatbot action:
+//   reply         -> outgoing text message (+ ai_interactions log)
+//   send_catalogue-> outgoing text built from the tenant `products` table
+//   launch_flow   -> outgoing interactive Flow message with a signed
+//                    flow_token (falls back to a text reply when the Flow
+//                    id / token secret isn't configured for this tenant)
+//   escalate      -> no customer message; assignment_events audit row
+//                    (chat waits in the unassigned pool) + ai log
+// Every handled message is logged to ai_interactions (§7 audit trail).
+
+import type { AiIntent } from "./ai-guardrails.ts";
+import {
+  defaultChatbotRules,
+  evaluateChatbot,
+  type BusinessSchedule,
+  type ChatbotDecision,
+  type Lang,
+} from "./chatbot.ts";
+import {
+  signFlowToken,
+  type FlowKind,
+} from "../../whatsapp-flows/token.ts";
+
+export interface BruneiInbound {
+  organizationId: string;
+  organizationAddress: string;
+  service: string;
+  /** The customer's address (conversation peer). */
+  peerAddress: string;
+  /** Meta message id (external_id) — the idempotency key for replies. */
+  externalId: string;
+  text: string | null;
+  buttonId: string | null;
+  conversationId: string | null;
+}
+
+export interface CatalogueItem {
+  name: string;
+  nameMs: string | null;
+  priceCents: number;
+  currency: string;
+}
+
+export type BruneiRow = Record<string, unknown>;
+
+export interface BruneiDeps {
+  findConversationId(
+    organizationId: string,
+    organizationAddress: string,
+    peerAddress: string,
+    service: string,
+  ): Promise<string | null>;
+  /** True when a chatbot reply already answers this inbound message. */
+  hasChatbotReply(
+    organizationId: string,
+    externalId: string,
+  ): Promise<boolean>;
+  insertMessage(row: BruneiRow): Promise<void>;
+  insertAiInteraction(row: BruneiRow): Promise<void>;
+  insertAssignmentEvent(row: BruneiRow): Promise<void>;
+  listProducts(organizationId: string): Promise<CatalogueItem[]>;
+}
+
+export interface BruneiConfig {
+  /** Published Flow ids per kind (tenant WABA). Missing = text fallback. */
+  flowIds: Partial<Record<FlowKind, string>>;
+  /** WHATSAPP_FLOW_TOKEN_SECRET; null disables Flow launches. */
+  flowTokenSecret: string | null;
+  schedule: BusinessSchedule | null;
+  outsideHoursReply: { en: string; ms: string };
+  fallbackReply: { en: string; ms: string };
+  catalogueEmptyReply: { en: string; ms: string };
+  flowUnavailableReply: { en: string; ms: string };
+}
+
+/** Default tenant schedule (Asia/Brunei): Mon–Fri 09:00–17:00 with the
+ * Friday Jumu'ah break 12:00–14:00; weekends closed. Tenant-configurable
+ * later (government Fri–Sat weekend differs). */
+export function defaultBruneiSchedule(): BusinessSchedule {
+  const weekday = { start: "09:00", end: "17:00" };
+  return {
+    hoursByWeekday: { 1: weekday, 2: weekday, 3: weekday, 4: weekday, 5: weekday },
+    jummahBreak: { start: "12:00", end: "14:00" },
+  };
+}
+
+export function sandboxBruneiConfig(
+  overrides: Partial<BruneiConfig> = {},
+): BruneiConfig {
+  return {
+    flowIds: {},
+    flowTokenSecret: null,
+    schedule: defaultBruneiSchedule(),
+    outsideHoursReply: {
+      en: "Thanks for your message! We are closed right now and will reply " +
+        "when we open. For urgent matters, please call us.",
+      ms: "Terima kasih atas mesej anda! Kami tutup sekarang dan akan " +
+        "membalas apabila dibuka. Untuk perkara mendesak, sila hubungi kami.",
+    },
+    fallbackReply: {
+      en: "Thanks for your message — our team will get back to you shortly. " +
+        "You can also type 'order', 'booking', 'quote' or 'catalogue'.",
+      ms: "Terima kasih atas mesej anda — pasukan kami akan membalas " +
+        "sekejap lagi. Anda juga boleh taip 'order', 'booking', 'quote' " +
+        "atau 'katalog'.",
+    },
+    catalogueEmptyReply: {
+      en: "Our catalogue is being updated. Please tell us what you are " +
+        "looking for and we will check.",
+      ms: "Katalog kami sedang dikemas kini. Sila beritahu apa yang " +
+        "anda cari dan kami akan semak.",
+    },
+    flowUnavailableReply: {
+      en: "Our online form isn't available just yet — please type your " +
+        "details here and our team will help you right away.",
+      ms: "Borang dalam talian kami belum tersedia — sila taip butiran " +
+        "anda di sini dan pasukan kami akan membantu anda.",
+    },
+    ...overrides,
+  };
+}
+
+export interface BruneiResult {
+  handled: boolean;
+  action: string | null;
+  reason: string;
+  lang: Lang;
+}
+
+const FLOW_COPY: Record<FlowKind, { en: string; ms: string }> = {
+  order: {
+    ms: "Tekan di bawah untuk buat pesanan anda.",
+    en: "Tap below to place your order.",
+  },
+  booking: {
+    ms: "Tekan di bawah untuk membuat tempahan anda.",
+    en: "Tap below to make your booking.",
+  },
+  quote: {
+    ms: "Tekan di bawah untuk meminta sebut harga.",
+    en: "Tap below to request a quote.",
+  },
+  feedback: {
+    ms: "Tekan di bawah untuk memberi maklum balas.",
+    en: "Tap below to leave feedback.",
+  },
+};
+
+const FLOW_CTA: Record<FlowKind, { ms: string; en: string }> = {
+  order: { ms: "Buat pesanan", en: "Place order" },
+  booking: { ms: "Buat tempahan", en: "Book now" },
+  quote: { ms: "Minta sebut harga", en: "Request quote" },
+  feedback: { ms: "Beri maklum balas", en: "Leave feedback" },
+};
+
+function pick(copy: { en: string; ms: string }, lang: Lang): string {
+  return lang === "en" ? copy.en : copy.ms;
+}
+
+function formatPrice(item: CatalogueItem): string {
+  return `${item.currency} ${(item.priceCents / 100).toFixed(2)}`;
+}
+
+function catalogueText(items: CatalogueItem[], lang: Lang): string {
+  const header = lang === "en" ? "Our catalogue:" : "Katalog kami:";
+  const lines = items.slice(0, 15).map((item) => {
+    const name = lang === "ms" && item.nameMs ? item.nameMs : item.name;
+    return `• ${name} — ${formatPrice(item)}`;
+  });
+  return [header, ...lines].join("\n");
+}
+
+function intentForRule(ruleId: string | null): AiIntent {
+  switch (ruleId) {
+    case "order_flow":
+      return "order";
+    case "booking_flow":
+      return "booking";
+    case "catalogue":
+      return "price";
+    case "human":
+      return "human_request";
+    default:
+      return "other";
+  }
+}
+
+function intentForEscalation(reasons: readonly string[]): AiIntent {
+  if (reasons.includes("payment_dispute")) return "payment";
+  if (reasons.includes("complaint")) return "complaint";
+  if (reasons.includes("human_request")) return "human_request";
+  return "other";
+}
+
+function intentForFlow(kind: FlowKind): AiIntent {
+  if (kind === "order") return "order";
+  if (kind === "booking") return "booking";
+  return "other";
+}
+
+export async function handleBruneiChatbot(
+  input: BruneiInbound,
+  deps: BruneiDeps,
+  config: BruneiConfig,
+  now: Date = new Date(),
+): Promise<BruneiResult> {
+  const text = input.text ?? "";
+  if (!text && !input.buttonId) {
+    return { handled: false, action: null, reason: "empty", lang: "ms" };
+  }
+  if (await deps.hasChatbotReply(input.organizationId, input.externalId)) {
+    return { handled: false, action: null, reason: "duplicate", lang: "ms" };
+  }
+
+  const decision: ChatbotDecision = evaluateChatbot(
+    { text, buttonId: input.buttonId },
+    defaultChatbotRules(),
+    {
+      now,
+      schedule: config.schedule,
+      outsideHoursReply: config.outsideHoursReply,
+      fallbackReply: config.fallbackReply,
+    },
+  );
+  const lang = decision.lang;
+
+  const conversationId = input.conversationId ??
+    await deps.findConversationId(
+      input.organizationId,
+      input.organizationAddress,
+      input.peerAddress,
+      input.service,
+    );
+
+  const logInteraction = async (fields: {
+    intent: AiIntent;
+    sentText: string | null;
+    escalated: boolean;
+  }) => {
+    await deps.insertAiInteraction({
+      organization_id: input.organizationId,
+      conversation_id: conversationId,
+      contact_address: input.peerAddress,
+      intent: fields.intent,
+      action: fields.escalated ? null : "answer",
+      question: text || null,
+      answer: fields.sentText,
+      sources: [],
+      confidence: null,
+      language: lang,
+      escalated: fields.escalated,
+      escalation_reasons: decision.escalationReasons,
+      ai_cost_cents: null,
+    });
+  };
+
+  const sendText = async (body: string) => {
+    await deps.insertMessage({
+      id: crypto.randomUUID(),
+      organization_id: input.organizationId,
+      conversation_id: conversationId ?? undefined,
+      service: input.service,
+      organization_address: input.organizationAddress,
+      conversation_address: input.peerAddress,
+      sender_address: null,
+      content: {
+        version: "1",
+        type: "text",
+        kind: "text",
+        text: body,
+        re_message_id: input.externalId,
+      },
+      agent_id: null,
+    });
+  };
+
+  const action = decision.action;
+  if (action === null) {
+    await logInteraction({ intent: "other", sentText: null, escalated: false });
+    return { handled: false, action: null, reason: decision.reason, lang };
+  }
+
+  if (action.kind === "escalate") {
+    if (conversationId) {
+      await deps.insertAssignmentEvent({
+        organization_id: input.organizationId,
+        conversation_id: conversationId,
+        actor: "system",
+        event: "unassigned",
+        note: "chatbot escalation: " +
+          (decision.escalationReasons.join(", ") || "human rule"),
+      });
+    }
+    await logInteraction({
+      // Trigger overrides carry reasons; a directly-matched escalate rule
+      // (e.g. "human") has none — take the intent from the rule instead.
+      intent: decision.escalationReasons.length > 0
+        ? intentForEscalation(decision.escalationReasons)
+        : intentForRule(decision.matchedRuleId),
+      sentText: null,
+      escalated: true,
+    });
+    return { handled: true, action: "escalate", reason: decision.reason, lang };
+  }
+
+  if (action.kind === "reply") {
+    const body = decision.replyText ?? "";
+    await sendText(body);
+    await logInteraction({
+      intent: intentForRule(decision.matchedRuleId),
+      sentText: body,
+      escalated: false,
+    });
+    return { handled: true, action: "reply", reason: decision.reason, lang };
+  }
+
+  if (action.kind === "send_catalogue") {
+    const items = await deps.listProducts(input.organizationId);
+    const body = items.length > 0
+      ? catalogueText(items, lang)
+      : pick(config.catalogueEmptyReply, lang);
+    await sendText(body);
+    await logInteraction({ intent: "price", sentText: body, escalated: false });
+    return {
+      handled: true,
+      action: "send_catalogue",
+      reason: decision.reason,
+      lang,
+    };
+  }
+
+  // launch_flow
+  const kind = action.flow;
+  const flowId = config.flowIds[kind];
+  const secret = config.flowTokenSecret;
+  if (!flowId || !secret) {
+    const body = pick(config.flowUnavailableReply, lang);
+    await sendText(body);
+    await logInteraction({
+      intent: intentForFlow(kind),
+      sentText: body,
+      escalated: false,
+    });
+    return {
+      handled: true,
+      action: "launch_flow_unavailable",
+      reason: decision.reason,
+      lang,
+    };
+  }
+
+  const flowToken = await signFlowToken(
+    {
+      org: input.organizationId,
+      conv: conversationId,
+      contact: input.peerAddress,
+      kind,
+      lang,
+    },
+    secret,
+  );
+  const bodyText = pick(FLOW_COPY[kind], lang);
+  await deps.insertMessage({
+    id: crypto.randomUUID(),
+    organization_id: input.organizationId,
+    conversation_id: conversationId ?? undefined,
+    service: input.service,
+    organization_address: input.organizationAddress,
+    conversation_address: input.peerAddress,
+    sender_address: null,
+    content: {
+      version: "1",
+      type: "data",
+      kind: "interactive",
+      re_message_id: input.externalId,
+      data: {
+        type: "flow",
+        body: { text: bodyText },
+        action: {
+          name: "flow",
+          parameters: {
+            flow_id: flowId,
+            flow_token: flowToken,
+            flow_cta: FLOW_CTA[kind][lang],
+            mode: "published",
+          },
+        },
+      },
+    },
+    agent_id: null,
+  });
+  await logInteraction({
+    intent: intentForFlow(kind),
+    sentText: bodyText,
+    escalated: false,
+  });
+  return {
+    handled: true,
+    action: "launch_flow",
+    reason: decision.reason,
+    lang,
+  };
+}
