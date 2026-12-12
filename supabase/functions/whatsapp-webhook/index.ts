@@ -678,7 +678,11 @@ async function runBruneiChatbot(
       quote: Deno.env.get("WA_FLOW_ID_QUOTE") ?? undefined,
       feedback: Deno.env.get("WA_FLOW_ID_FEEDBACK") ?? undefined,
     },
-    aiMode: Deno.env.get("AI_MODE") === "shadow" ? "shadow" : "off",
+    aiMode: Deno.env.get("AI_MODE") === "auto"
+      ? "auto"
+      : Deno.env.get("AI_MODE") === "shadow"
+      ? "shadow"
+      : "off",
     aiKnowledgeText: Deno.env.get("AI_KNOWLEDGE_TEXT") ?? "",
   });
   const openRouterKey = Deno.env.get("OPENROUTER_API_KEY") ?? "";

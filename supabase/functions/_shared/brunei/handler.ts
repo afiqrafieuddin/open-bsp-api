@@ -82,8 +82,9 @@ export interface BruneiConfig {
   fallbackReply: { en: string; ms: string };
   catalogueEmptyReply: { en: string; ms: string };
   flowUnavailableReply: { en: string; ms: string };
-  /** "off" = rules only. "shadow" = log LLM proposals, never send them. */
-  aiMode: "off" | "shadow";
+  /** "off" = rules only. "shadow" = log proposals, never send. "auto" =
+   * send a guardrail-allowed proposal instead of a rules text reply. */
+  aiMode: "off" | "shadow" | "auto";
   /** Approved tenant facts handed to the model as source material. */
   aiKnowledgeText: string;
 }
@@ -324,12 +325,14 @@ export async function handleBruneiChatbot(
     });
   };
 
-  // Shadow AI (aiMode "shadow"): ask the LLM for a proposal and log it
-  // with the guardrail verdict, but NEVER send it — the rules outcome
-  // stands. Failures are swallowed: shadow must not break replies.
-  const runShadowAi = async () => {
-    if (config.aiMode !== "shadow" || !deps.proposeAiAnswer || !text) {
-      return;
+  // AI layer: prepare the LLM proposal once (shadow/auto), judged by the
+  // §7 guardrails. Shadow never sends it; auto may send it in place of a
+  // rules text reply (reply/send_catalogue only — escalations, Flow
+  // launches and the after-hours notice always stand) when the guard
+  // allows. Failures yield null: AI must never break the rules outcome.
+  const preparedAi = (async () => {
+    if (config.aiMode === "off" || !deps.proposeAiAnswer || !text) {
+      return null;
     }
     try {
       const products = await deps.listProducts(input.organizationId);
@@ -339,7 +342,7 @@ export async function handleBruneiChatbot(
         products,
         knowledgeText: config.aiKnowledgeText,
       });
-      if (!proposal) return;
+      if (!proposal) return null;
       const guard = shouldAiAnswer(text, {
         intent: proposal.intent,
         action: proposal.action,
@@ -353,30 +356,48 @@ export async function handleBruneiChatbot(
       if (proposal.hasSource && config.aiKnowledgeText.trim()) {
         sources.push("knowledge");
       }
+      return { proposal, answer: guard.answer, reasons: guard.reasons, sources };
+    } catch {
+      return null;
+    }
+  })();
+
+  const ai = await preparedAi;
+  const aiSendText =
+    config.aiMode === "auto" && ai?.answer &&
+      decision.reason !== "outside_hours" &&
+      (decision.action?.kind === "reply" ||
+        decision.action?.kind === "send_catalogue")
+      ? ai.proposal.answer
+      : null;
+
+  const logAiProposal = async () => {
+    if (!ai) return;
+    try {
       await deps.insertAiInteraction({
         organization_id: input.organizationId,
         conversation_id: conversationId,
         contact_address: input.peerAddress,
-        intent: proposal.intent,
-        action: proposal.action,
+        intent: ai.proposal.intent,
+        action: ai.proposal.action,
         question: text,
-        answer: proposal.answer,
-        sources,
-        confidence: proposal.confidence,
+        answer: ai.proposal.answer,
+        sources: ai.sources,
+        confidence: ai.proposal.confidence,
         language: lang,
-        escalated: !guard.answer,
-        escalation_reasons: guard.reasons,
+        escalated: !ai.answer,
+        escalation_reasons: ai.reasons,
         ai_cost_cents: null,
       });
     } catch {
-      // Shadow only — the customer already got the rules outcome.
+      // Logging only — the customer already got the outcome.
     }
   };
 
   const action = decision.action;
   if (action === null) {
     await logInteraction({ intent: "other", sentText: null, escalated: false });
-    await runShadowAi();
+    await logAiProposal();
     return { handled: false, action: null, reason: decision.reason, lang };
   }
 
@@ -400,30 +421,31 @@ export async function handleBruneiChatbot(
       sentText: null,
       escalated: true,
     });
-    await runShadowAi();
+    await logAiProposal();
     return { handled: true, action: "escalate", reason: decision.reason, lang };
   }
 
   if (action.kind === "reply") {
-    const body = decision.replyText ?? "";
+    const body = aiSendText ?? decision.replyText ?? "";
     await sendText(body);
     await logInteraction({
       intent: intentForRule(decision.matchedRuleId),
       sentText: body,
       escalated: false,
     });
-    await runShadowAi();
+    await logAiProposal();
     return { handled: true, action: "reply", reason: decision.reason, lang };
   }
 
   if (action.kind === "send_catalogue") {
     const items = await deps.listProducts(input.organizationId);
-    const body = items.length > 0
-      ? catalogueText(items, lang)
-      : pick(config.catalogueEmptyReply, lang);
+    const body = aiSendText ??
+      (items.length > 0
+        ? catalogueText(items, lang)
+        : pick(config.catalogueEmptyReply, lang));
     await sendText(body);
     await logInteraction({ intent: "price", sentText: body, escalated: false });
-    await runShadowAi();
+    await logAiProposal();
     return {
       handled: true,
       action: "send_catalogue",
@@ -444,7 +466,7 @@ export async function handleBruneiChatbot(
       sentText: body,
       escalated: false,
     });
-    await runShadowAi();
+    await logAiProposal();
     return {
       handled: true,
       action: "launch_flow_unavailable",
@@ -501,7 +523,7 @@ export async function handleBruneiChatbot(
     sentText: bodyText,
     escalated: false,
   });
-  await runShadowAi();
+  await logAiProposal();
   return {
     handled: true,
     action: "launch_flow",
