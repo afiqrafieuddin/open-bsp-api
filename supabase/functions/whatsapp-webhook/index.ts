@@ -684,6 +684,9 @@ async function runBruneiChatbot(
       ? "shadow"
       : "off",
     aiKnowledgeText: Deno.env.get("AI_KNOWLEDGE_TEXT") ?? "",
+    // Sandbox/demo only: BRUNEI_ALWAYS_OPEN=1 drops the business-hours
+    // schedule so in-hours behavior (incl. AI auto) applies at any time.
+    ...(Deno.env.get("BRUNEI_ALWAYS_OPEN") === "1" ? { schedule: null } : {}),
   });
   const openRouterKey = Deno.env.get("OPENROUTER_API_KEY") ?? "";
 
