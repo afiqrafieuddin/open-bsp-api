@@ -159,6 +159,19 @@ const FLOW_CTA: Record<FlowKind, { ms: string; en: string }> = {
   feedback: { ms: "Beri maklum balas", en: "Leave feedback" },
 };
 
+// First-screen data the Flow JSON cannot hold statically (option lists for
+// data-source components), supplied via flow_action_payload so opening the
+// Flow needs no endpoint INIT round-trip. Keep in sync with
+// commerce/flows/scripts/send-flow.mjs FLOW_INIT_DATA.
+const FLOW_INIT_DATA: Partial<Record<FlowKind, Record<string, unknown>>> = {
+  order: {
+    fulfilment_options: [
+      { id: "pickup", title: "Ambil sendiri / Pickup" },
+      { id: "delivery", title: "Penghantaran / Delivery" },
+    ],
+  },
+};
+
 function pick(copy: { en: string; ms: string }, lang: Lang): string {
   return lang === "en" ? copy.en : copy.ms;
 }
@@ -389,6 +402,9 @@ export async function handleBruneiChatbot(
             flow_token: flowToken,
             flow_cta: FLOW_CTA[kind][lang],
             mode: "published",
+            ...(FLOW_INIT_DATA[kind]
+              ? { flow_action_payload: { data: FLOW_INIT_DATA[kind] } }
+              : {}),
           },
         },
       },
