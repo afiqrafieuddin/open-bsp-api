@@ -48,6 +48,7 @@ import {
   handleBruneiChatbot,
   sandboxBruneiConfig,
 } from "../_shared/brunei/handler.ts";
+import { proposeAiAnswerOpenRouter } from "../_shared/brunei/ai-provider.ts";
 
 const API_VERSION = "v24.0";
 const VERIFY_TOKEN = Deno.env.get("WHATSAPP_VERIFY_TOKEN");
@@ -677,7 +678,10 @@ async function runBruneiChatbot(
       quote: Deno.env.get("WA_FLOW_ID_QUOTE") ?? undefined,
       feedback: Deno.env.get("WA_FLOW_ID_FEEDBACK") ?? undefined,
     },
+    aiMode: Deno.env.get("AI_MODE") === "shadow" ? "shadow" : "off",
+    aiKnowledgeText: Deno.env.get("AI_KNOWLEDGE_TEXT") ?? "",
   });
+  const openRouterKey = Deno.env.get("OPENROUTER_API_KEY") ?? "";
 
   // The Brunei tables are not in the generated db_types yet; the untyped
   // client view is deliberate (same pattern as whatsapp-flows/index.ts).
@@ -771,6 +775,17 @@ async function runBruneiChatbot(
               currency: p.currency,
             }));
           },
+          ...(openRouterKey
+            ? {
+              proposeAiAnswer: async (aiInput) =>
+                proposeAiAnswerOpenRouter(fetch, {
+                  apiKey: openRouterKey,
+                  model: Deno.env.get("AI_MODEL")?.trim() ||
+                    "openai/gpt-4o-mini",
+                  input: aiInput,
+                }),
+            }
+            : {}),
         },
         config,
       );

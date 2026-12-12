@@ -14,7 +14,8 @@
 //                    (chat waits in the unassigned pool) + ai log
 // Every handled message is logged to ai_interactions (§7 audit trail).
 
-import type { AiIntent } from "./ai-guardrails.ts";
+import { shouldAiAnswer, type AiIntent } from "./ai-guardrails.ts";
+import type { AiProposal, AiProposalInput } from "./ai-provider.ts";
 import {
   defaultChatbotRules,
   evaluateChatbot,
@@ -65,6 +66,10 @@ export interface BruneiDeps {
   insertAiInteraction(row: BruneiRow): Promise<void>;
   insertAssignmentEvent(row: BruneiRow): Promise<void>;
   listProducts(organizationId: string): Promise<CatalogueItem[]>;
+  /** Optional LLM proposal source (shadow mode); absent = rules only. */
+  proposeAiAnswer?(
+    input: AiProposalInput,
+  ): Promise<AiProposal | null>;
 }
 
 export interface BruneiConfig {
@@ -77,6 +82,10 @@ export interface BruneiConfig {
   fallbackReply: { en: string; ms: string };
   catalogueEmptyReply: { en: string; ms: string };
   flowUnavailableReply: { en: string; ms: string };
+  /** "off" = rules only. "shadow" = log LLM proposals, never send them. */
+  aiMode: "off" | "shadow";
+  /** Approved tenant facts handed to the model as source material. */
+  aiKnowledgeText: string;
 }
 
 /** Default tenant schedule (Asia/Brunei): Mon–Fri 09:00–17:00 with the
@@ -122,6 +131,8 @@ export function sandboxBruneiConfig(
       ms: "Borang dalam talian kami belum tersedia — sila taip butiran " +
         "anda di sini dan pasukan kami akan membantu anda.",
     },
+    aiMode: "off",
+    aiKnowledgeText: "",
     ...overrides,
   };
 }
@@ -313,9 +324,59 @@ export async function handleBruneiChatbot(
     });
   };
 
+  // Shadow AI (aiMode "shadow"): ask the LLM for a proposal and log it
+  // with the guardrail verdict, but NEVER send it — the rules outcome
+  // stands. Failures are swallowed: shadow must not break replies.
+  const runShadowAi = async () => {
+    if (config.aiMode !== "shadow" || !deps.proposeAiAnswer || !text) {
+      return;
+    }
+    try {
+      const products = await deps.listProducts(input.organizationId);
+      const proposal = await deps.proposeAiAnswer({
+        text,
+        lang,
+        products,
+        knowledgeText: config.aiKnowledgeText,
+      });
+      if (!proposal) return;
+      const guard = shouldAiAnswer(text, {
+        intent: proposal.intent,
+        action: proposal.action,
+        hasSource: proposal.hasSource,
+        confidence: proposal.confidence,
+      });
+      const sources: string[] = [];
+      if (proposal.hasSource && products.length > 0) {
+        sources.push("catalogue");
+      }
+      if (proposal.hasSource && config.aiKnowledgeText.trim()) {
+        sources.push("knowledge");
+      }
+      await deps.insertAiInteraction({
+        organization_id: input.organizationId,
+        conversation_id: conversationId,
+        contact_address: input.peerAddress,
+        intent: proposal.intent,
+        action: proposal.action,
+        question: text,
+        answer: proposal.answer,
+        sources,
+        confidence: proposal.confidence,
+        language: lang,
+        escalated: !guard.answer,
+        escalation_reasons: guard.reasons,
+        ai_cost_cents: null,
+      });
+    } catch {
+      // Shadow only — the customer already got the rules outcome.
+    }
+  };
+
   const action = decision.action;
   if (action === null) {
     await logInteraction({ intent: "other", sentText: null, escalated: false });
+    await runShadowAi();
     return { handled: false, action: null, reason: decision.reason, lang };
   }
 
@@ -339,6 +400,7 @@ export async function handleBruneiChatbot(
       sentText: null,
       escalated: true,
     });
+    await runShadowAi();
     return { handled: true, action: "escalate", reason: decision.reason, lang };
   }
 
@@ -350,6 +412,7 @@ export async function handleBruneiChatbot(
       sentText: body,
       escalated: false,
     });
+    await runShadowAi();
     return { handled: true, action: "reply", reason: decision.reason, lang };
   }
 
@@ -360,6 +423,7 @@ export async function handleBruneiChatbot(
       : pick(config.catalogueEmptyReply, lang);
     await sendText(body);
     await logInteraction({ intent: "price", sentText: body, escalated: false });
+    await runShadowAi();
     return {
       handled: true,
       action: "send_catalogue",
@@ -380,6 +444,7 @@ export async function handleBruneiChatbot(
       sentText: body,
       escalated: false,
     });
+    await runShadowAi();
     return {
       handled: true,
       action: "launch_flow_unavailable",
@@ -436,6 +501,7 @@ export async function handleBruneiChatbot(
     sentText: bodyText,
     escalated: false,
   });
+  await runShadowAi();
   return {
     handled: true,
     action: "launch_flow",
