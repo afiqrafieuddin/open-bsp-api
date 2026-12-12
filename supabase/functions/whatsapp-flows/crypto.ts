@@ -167,6 +167,43 @@ export async function decryptRequest(
   return { payload, aesKey: aesKeyBytes, iv };
 }
 
+/**
+ * Verify Meta's X-Hub-Signature-256 header: hex HMAC-SHA256 of the raw
+ * request body keyed with the connected app's App Secret, sent as
+ * "sha256=<hex>". Constant-time comparison; malformed headers fail closed.
+ */
+export async function verifyHubSignature(
+  rawBody: string,
+  appSecret: string,
+  signatureHeader: string | null,
+): Promise<boolean> {
+  if (!signatureHeader?.startsWith("sha256=")) return false;
+  const expectedHex = signatureHeader.slice("sha256=".length).trim()
+    .toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(expectedHex)) return false;
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(appSecret) as BufferSource,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(rawBody) as BufferSource,
+  );
+  const actualHex = Array.from(new Uint8Array(mac), (b) =>
+    b.toString(16).padStart(2, "0")).join("");
+
+  let diff = 0;
+  for (let i = 0; i < expectedHex.length; i++) {
+    diff |= expectedHex.charCodeAt(i) ^ actualHex.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export async function encryptResponse(
   response: unknown,
   aesKey: Uint8Array,

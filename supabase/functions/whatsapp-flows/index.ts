@@ -6,6 +6,7 @@ import {
   encryptResponse,
   FlowDecryptionError,
   isEncryptedFlowRequest,
+  verifyHubSignature,
 } from "./crypto.ts";
 import { handleFlowRequest, type FlowDeps } from "./flow.ts";
 import { verifyFlowToken } from "./token.ts";
@@ -19,6 +20,8 @@ import { verifyFlowToken } from "./token.ts";
  *   WHATSAPP_FLOW_PRIVATE_KEY_PEM  RSA private key matching the registered
  *                                  public key (PEM; "\n" escapes accepted)
  *   WHATSAPP_FLOW_TOKEN_SECRET     HMAC secret for flow_tokens we mint
+ *   WHATSAPP_APP_SECRET            optional; when set, X-Hub-Signature-256
+ *                                  (HMAC of the raw body) must verify
  *
  * On a valid data_exchange submission a flow_submissions row is inserted
  * (orders also become pipeline orders in `enquiry`). Decryption failures
@@ -114,6 +117,22 @@ Deno.serve(async (req) => {
   const text = await req.text();
   if (text.length > MAX_BODY_BYTES) {
     return new Response("Payload too large", { status: 413 });
+  }
+
+  // Meta signs requests with the connected app's App Secret
+  // (X-Hub-Signature-256). Enforced only when WHATSAPP_APP_SECRET is set, so
+  // the sandbox deploy keeps working until the secret is configured.
+  const appSecret = Deno.env.get("WHATSAPP_APP_SECRET");
+  if (
+    appSecret &&
+    !(await verifyHubSignature(
+      text,
+      appSecret,
+      req.headers.get("X-Hub-Signature-256"),
+    ))
+  ) {
+    log.warn("whatsapp-flows: invalid X-Hub-Signature-256");
+    return new Response("Invalid signature", { status: 401 });
   }
 
   let body: unknown;
