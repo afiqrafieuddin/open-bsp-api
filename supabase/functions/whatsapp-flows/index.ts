@@ -152,7 +152,11 @@ Deno.serve(async (req) => {
   const token = flowToken
     ? await verifyFlowToken(flowToken, tokenSecret)
     : null;
-  if (!token) {
+  // Meta's health-check ping (and client error notices) carry no flow token;
+  // answer those without verification, require a valid token for all else.
+  const tokenFree = decrypted.payload.action === "ping" ||
+    typeof decrypted.payload.data?.error === "string";
+  if (!token && !tokenFree) {
     log.warn("whatsapp-flows: invalid or expired flow_token");
     return new Response("Invalid flow token", { status: 400 });
   }

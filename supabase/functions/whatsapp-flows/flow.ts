@@ -76,7 +76,7 @@ function errorScreen(
 
 export async function handleFlowRequest(
   req: FlowRequestPayload,
-  token: FlowTokenPayload,
+  token: FlowTokenPayload | null,
   deps: FlowDeps,
 ): Promise<FlowResponse> {
   // Health check WhatsApp sends to published Flows.
@@ -88,6 +88,11 @@ export async function handleFlowRequest(
   if (typeof req.data?.error === "string") {
     return { data: { acknowledged: true } };
   }
+
+  // Everything past ping/error notices needs a verified token (the caller
+  // rejects token-less requests with 400 before dispatch; this is defense
+  // in depth for direct callers/tests).
+  if (!token) throw new Error(`Flow token required for action ${req.action}`);
 
   const screen = SCREEN_BY_KIND[token.kind];
   const lang = token.lang;
