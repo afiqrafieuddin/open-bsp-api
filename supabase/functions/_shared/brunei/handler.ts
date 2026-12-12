@@ -170,6 +170,26 @@ const FLOW_INIT_DATA: Partial<Record<FlowKind, Record<string, unknown>>> = {
       { id: "delivery", title: "Penghantaran / Delivery" },
     ],
   },
+  // booking has no data-source components, so it needs no init data.
+  quote: {
+    preferred_contact_options: [
+      { id: "whatsapp", title: "WhatsApp" },
+      { id: "call", title: "Panggilan / Call" },
+    ],
+  },
+  feedback: {
+    rating_options: [
+      { id: "5", title: "5 — Sangat puas / Great" },
+      { id: "4", title: "4 — Puas / Good" },
+      { id: "3", title: "3 — Biasa / Average" },
+      { id: "2", title: "2 — Kurang puas / Poor" },
+      { id: "1", title: "1 — Kecewa / Very poor" },
+    ],
+    follow_up_options: [
+      { id: "yes", title: "Ya / Yes" },
+      { id: "no", title: "Tidak / No" },
+    ],
+  },
 };
 
 function pick(copy: { en: string; ms: string }, lang: Lang): string {
