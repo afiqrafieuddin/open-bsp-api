@@ -146,3 +146,8 @@ entrypoint = "./functions/slack-webhook/index.ts"
 verify_jwt = false
 import_map = "./functions/deno.json"
 entrypoint = "./functions/slack-dispatcher/index.ts"
+
+[functions.whatsapp-flows]
+verify_jwt = false
+import_map = "./functions/deno.json"
+entrypoint = "./functions/whatsapp-flows/index.ts"
