@@ -14,7 +14,11 @@
 //                    (chat waits in the unassigned pool) + ai log
 // Every handled message is logged to ai_interactions (§7 audit trail).
 
-import { shouldAiAnswer, type AiIntent } from "./ai-guardrails.ts";
+import {
+  detectLanguage,
+  shouldAiAnswer,
+  type AiIntent,
+} from "./ai-guardrails.ts";
 import type { AiProposal, AiProposalInput } from "./ai-provider.ts";
 import {
   defaultChatbotRules,
@@ -39,6 +43,11 @@ export interface BruneiInbound {
   text: string | null;
   buttonId: string | null;
   conversationId: string | null;
+  /** Inbound media kind ("image" | "video" | ...) when the message carried
+   * media; `text` then holds the media caption (may be null). */
+  mediaKind?: string | null;
+  /** Internal messages.id of the inbound row (payment-proof pointer). */
+  messageId?: string | null;
 }
 
 export interface CatalogueItem {
@@ -49,6 +58,13 @@ export interface CatalogueItem {
 }
 
 export type BruneiRow = Record<string, unknown>;
+
+/** Minimal order shape the payment-proof branch needs. */
+export interface ProofOrder {
+  id: string;
+  reference: string;
+  paymentStatus: string;
+}
 
 export interface BruneiDeps {
   findConversationId(
@@ -66,6 +82,20 @@ export interface BruneiDeps {
   insertAiInteraction(row: BruneiRow): Promise<void>;
   insertAssignmentEvent(row: BruneiRow): Promise<void>;
   listProducts(organizationId: string): Promise<CatalogueItem[]>;
+  /** Payment proof (§3 #6): find the order an image proof belongs to —
+   * by caption reference when given, else the customer's most recent open
+   * unpaid order. Absent deps = image messages fall through to rules. */
+  findOrderForProof?(
+    organizationId: string,
+    peerAddress: string,
+    reference: string | null,
+  ): Promise<ProofOrder | null>;
+  /** unpaid/proof_rejected -> awaiting_proof; false when already moved. */
+  markProofReceived?(
+    orderId: string,
+    messageId: string,
+  ): Promise<boolean>;
+  insertOrderEvent?(row: BruneiRow): Promise<void>;
   /** Optional LLM proposal source (shadow mode); absent = rules only. */
   proposeAiAnswer?(
     input: AiProposalInput,
@@ -82,6 +112,11 @@ export interface BruneiConfig {
   fallbackReply: { en: string; ms: string };
   catalogueEmptyReply: { en: string; ms: string };
   flowUnavailableReply: { en: string; ms: string };
+  /** Payment-proof replies (§3 #6); `{reference}` is filled in. */
+  proofReceivedReply: { en: string; ms: string };
+  proofAlreadyReceivedReply: { en: string; ms: string };
+  proofAlreadyConfirmedReply: { en: string; ms: string };
+  proofUnmatchedReply: { en: string; ms: string };
   /** "off" = rules only. "shadow" = log proposals, never send. "auto" =
    * send a guardrail-allowed proposal instead of a rules text reply. */
   aiMode: "off" | "shadow" | "auto";
@@ -131,6 +166,28 @@ export function sandboxBruneiConfig(
         "details here and our team will help you right away.",
       ms: "Borang dalam talian kami belum tersedia — sila taip butiran " +
         "anda di sini dan pasukan kami akan membantu anda.",
+    },
+    proofReceivedReply: {
+      en: "Thank you! Your payment proof for order {reference} has been " +
+        "received. Our team will verify it shortly.",
+      ms: "Terima kasih! Bukti bayaran untuk pesanan {reference} telah " +
+        "diterima. Pasukan kami akan menyemak dan mengesahkannya tidak lama lagi.",
+    },
+    proofAlreadyReceivedReply: {
+      en: "Thank you — we have already received your payment proof for " +
+        "order {reference} and are checking it.",
+      ms: "Terima kasih — bukti bayaran anda untuk pesanan {reference} " +
+        "telah pun kami terima dan sedang disemak.",
+    },
+    proofAlreadyConfirmedReply: {
+      en: "Thank you — payment for order {reference} is already confirmed.",
+      ms: "Terima kasih — bayaran untuk pesanan {reference} telah pun disahkan.",
+    },
+    proofUnmatchedReply: {
+      en: "Thank you for the image. To match your payment, please reply " +
+        "with your order number (for example BN-202612-0001).",
+      ms: "Terima kasih atas gambar tersebut. Untuk memadankan bayaran " +
+        "anda, sila balas dengan nombor pesanan anda (contoh: BN-202612-0001).",
     },
     aiMode: "off",
     aiKnowledgeText: "",
@@ -208,6 +265,21 @@ function pick(copy: { en: string; ms: string }, lang: Lang): string {
   return lang === "en" ? copy.en : copy.ms;
 }
 
+/** Order reference in a proof caption, e.g. "BN-TEST-001", "BN-202612-0001".
+ * First hyphenated token containing a digit, upper-cased for lookup. */
+function extractReference(caption: string): string | null {
+  const candidates = caption.match(/\b[A-Za-z]{2,}(?:-[A-Za-z0-9]+)+\b/g) ??
+    [];
+  for (const candidate of candidates) {
+    if (/\d/.test(candidate)) return candidate.toUpperCase();
+  }
+  return null;
+}
+
+function fillReference(template: string, reference: string): string {
+  return template.replace("{reference}", reference);
+}
+
 function formatPrice(item: CatalogueItem): string {
   return `${item.currency} ${(item.priceCents / 100).toFixed(2)}`;
 }
@@ -256,11 +328,170 @@ export async function handleBruneiChatbot(
   now: Date = new Date(),
 ): Promise<BruneiResult> {
   const text = input.text ?? "";
-  if (!text && !input.buttonId) {
+  const isImageProof = input.mediaKind === "image" &&
+    !!deps.findOrderForProof && !!deps.markProofReceived;
+  if (!text && !input.buttonId && !isImageProof) {
     return { handled: false, action: null, reason: "empty", lang: "ms" };
   }
   if (await deps.hasChatbotReply(input.organizationId, input.externalId)) {
     return { handled: false, action: null, reason: "duplicate", lang: "ms" };
+  }
+
+  // Payment proof (§3 #6): an image is a bank-transfer screenshot until
+  // staff say otherwise. Match by caption reference, else the customer's
+  // most recent open unpaid order; mark awaiting_proof for staff to verify
+  // in the Orders UI. Never auto-confirms payment. Runs regardless of
+  // business hours — a proof arriving at night still gets its receipt.
+  if (isImageProof) {
+    const proofLang: Lang = text && detectLanguage(text) === "en"
+      ? "en"
+      : "ms";
+    const proofConversationId = input.conversationId ??
+      await deps.findConversationId(
+        input.organizationId,
+        input.organizationAddress,
+        input.peerAddress,
+        input.service,
+      );
+    const sendProofText = async (body: string) => {
+      await deps.insertMessage({
+        id: crypto.randomUUID(),
+        organization_id: input.organizationId,
+        conversation_id: proofConversationId ?? undefined,
+        service: input.service,
+        organization_address: input.organizationAddress,
+        conversation_address: input.peerAddress,
+        sender_address: null,
+        content: {
+          version: "1",
+          type: "text",
+          kind: "text",
+          text: body,
+          re_message_id: input.externalId,
+        },
+        agent_id: null,
+      });
+    };
+    const logProof = async (body: string | null, escalated: boolean) => {
+      await deps.insertAiInteraction({
+        organization_id: input.organizationId,
+        conversation_id: proofConversationId,
+        contact_address: input.peerAddress,
+        intent: "payment",
+        action: escalated ? null : "answer",
+        question: text || null,
+        answer: body,
+        sources: [],
+        confidence: null,
+        language: proofLang,
+        escalated,
+        escalation_reasons: escalated ? ["proof_unmatched"] : [],
+        ai_cost_cents: null,
+      });
+    };
+
+    const reference = text ? extractReference(text) : null;
+    const order = await deps.findOrderForProof!(
+      input.organizationId,
+      input.peerAddress,
+      reference,
+    );
+
+    if (!order) {
+      const body = pick(config.proofUnmatchedReply, proofLang);
+      await sendProofText(body);
+      await logProof(body, true);
+      if (proofConversationId) {
+        await deps.insertAssignmentEvent({
+          organization_id: input.organizationId,
+          conversation_id: proofConversationId,
+          actor: "system",
+          event: "unassigned",
+          note: "payment proof unmatched" +
+            (reference ? ` (caption ref ${reference})` : ""),
+        });
+      }
+      return {
+        handled: true,
+        action: "payment_proof_unmatched",
+        reason: "proof_unmatched",
+        lang: proofLang,
+      };
+    }
+
+    if (order.paymentStatus === "awaiting_proof") {
+      const body = fillReference(
+        pick(config.proofAlreadyReceivedReply, proofLang),
+        order.reference,
+      );
+      await sendProofText(body);
+      await logProof(body, false);
+      return {
+        handled: true,
+        action: "payment_proof_duplicate",
+        reason: "proof_already_received",
+        lang: proofLang,
+      };
+    }
+
+    if (order.paymentStatus !== "unpaid" &&
+      order.paymentStatus !== "proof_rejected") {
+      const body = fillReference(
+        pick(config.proofAlreadyConfirmedReply, proofLang),
+        order.reference,
+      );
+      await sendProofText(body);
+      await logProof(body, false);
+      return {
+        handled: true,
+        action: "payment_proof_duplicate",
+        reason: "proof_already_confirmed",
+        lang: proofLang,
+      };
+    }
+
+    const marked = await deps.markProofReceived!(
+      order.id,
+      input.messageId ?? input.externalId,
+    );
+    if (!marked) {
+      // Lost a race: another proof marked this order first.
+      const body = fillReference(
+        pick(config.proofAlreadyReceivedReply, proofLang),
+        order.reference,
+      );
+      await sendProofText(body);
+      await logProof(body, false);
+      return {
+        handled: true,
+        action: "payment_proof_duplicate",
+        reason: "proof_already_received",
+        lang: proofLang,
+      };
+    }
+    if (deps.insertOrderEvent) {
+      await deps.insertOrderEvent({
+        organization_id: input.organizationId,
+        order_id: order.id,
+        actor: "customer",
+        event: "payment_proof_received",
+        from_payment_status: order.paymentStatus,
+        to_payment_status: "awaiting_proof",
+        note: text || null,
+      });
+    }
+    const body = fillReference(
+      pick(config.proofReceivedReply, proofLang),
+      order.reference,
+    );
+    await sendProofText(body);
+    await logProof(body, false);
+    return {
+      handled: true,
+      action: "payment_proof",
+      reason: "proof_matched",
+      lang: proofLang,
+    };
   }
 
   const decision: ChatbotDecision = evaluateChatbot(

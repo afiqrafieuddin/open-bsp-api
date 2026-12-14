@@ -707,7 +707,13 @@ async function runBruneiChatbot(
       const content = (row.content ?? {}) as Record<string, unknown>;
       const text = typeof content.text === "string" ? content.text : null;
       const buttonId = extractButtonId(content);
-      if (!text && !buttonId) continue;
+      // Image messages reach the handler as payment-proof candidates
+      // (caption in `text`, may be null); other media without a caption
+      // still skip.
+      const mediaKind = typeof content.kind === "string"
+        ? content.kind
+        : null;
+      if (!text && !buttonId && mediaKind !== "image") continue;
 
       const result = await handleBruneiChatbot(
         {
@@ -719,6 +725,8 @@ async function runBruneiChatbot(
           text,
           buttonId,
           conversationId: row.conversation_id ?? null,
+          mediaKind,
+          messageId: (row as { id?: string }).id ?? null,
         },
         {
           findConversationId: async (orgId, orgAddress, peer, service) => {
@@ -756,6 +764,63 @@ async function runBruneiChatbot(
           insertAssignmentEvent: async (event: BruneiRow) => {
             const { error } = await anyClient
               .from("assignment_events")
+              .insert(event);
+            if (error) throw error;
+          },
+          // Payment proof (wa-saas migration 20261212120000): caption
+          // reference first (looked up case-insensitively), else the
+          // customer's most recent open order still awaiting a proof.
+          // Contact addresses are stored with or without "+" depending on
+          // the writer, so match both spellings of the peer number.
+          findOrderForProof: async (orgId, peer, reference) => {
+            let query = anyClient
+              .from("orders")
+              .select("id, reference, payment_status")
+              .eq("organization_id", orgId)
+              .not("status", "in", "(completed,cancelled)")
+              .order("created_at", { ascending: false })
+              .limit(1);
+            if (reference) {
+              query = query.ilike("reference", reference);
+            } else {
+              const digits = peer.replace(/\D/g, "");
+              query = query
+                .in("contact_address", [...new Set([peer, `+${digits}`, digits])])
+                .in("payment_status", [
+                  "unpaid",
+                  "proof_rejected",
+                  "awaiting_proof",
+                ]);
+            }
+            const { data, error } = await query.maybeSingle();
+            if (error) throw error;
+            return data
+              ? {
+                id: data.id as string,
+                reference: data.reference as string,
+                paymentStatus: data.payment_status as string,
+              }
+              : null;
+          },
+          markProofReceived: async (orderId, messageId) => {
+            const { data, error } = await anyClient
+              .from("orders")
+              .update({
+                payment_status: "awaiting_proof",
+                payment_proof_message_id: messageId,
+                payment_proof_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              })
+              .eq("id", orderId)
+              .in("payment_status", ["unpaid", "proof_rejected"])
+              .select("id")
+              .maybeSingle();
+            if (error) throw error;
+            return !!data;
+          },
+          insertOrderEvent: async (event: BruneiRow) => {
+            const { error } = await anyClient
+              .from("order_events")
               .insert(event);
             if (error) throw error;
           },
