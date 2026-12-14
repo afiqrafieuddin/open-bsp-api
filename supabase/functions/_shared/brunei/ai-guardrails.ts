@@ -215,9 +215,12 @@ export interface AiGuardDecision {
   reason: string | null;
 }
 
+// "payment" is deliberately absent: informational payment-method answers
+// (how/where to pay, from approved knowledge) may auto-answer when sourced
+// and confident. Confirming receipt stays blocked via NEVER_AUTO_ACTIONS,
+// and payment disputes still escalate via PAYMENT_PHRASES above.
 const ESCALATING_INTENTS: readonly AiIntent[] = [
   "complaint",
-  "payment",
   "human_request",
 ];
 
